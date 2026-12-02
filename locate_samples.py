@@ -123,6 +123,10 @@ def get_filepaths(study_ids, infile):
             continue
         if prefix in study_ids:
             filepath_dict[prefix].append(filepath.strip())
+        if prefix.startswith("neg"):
+            filepath_dict[prefix].append(filepath.strip())
+        if prefix.startswith("pos"):
+            filepath_dict[prefix].append(filepath.strip())
 
     return filepath_dict
 
@@ -236,8 +240,13 @@ def build_replicate_metadata(fb_file, eb_file, study, outdir):
             e.readline()
             for line in e.readlines():
                 sam_id, eb = line.strip().split("\t")
-                fb = fblank_dict[sam_id]
+                if sam_id not in fblank_dict.keys():
+                    fb = "NA"
+                else:
+                    fb = fblank_dict[sam_id]
                 o.write(f"{sam_id}\t{eb}\t{fb}\n")
+
+    return
 
 def main():
     args = get_args()
