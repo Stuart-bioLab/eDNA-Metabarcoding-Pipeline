@@ -9,6 +9,7 @@ import sys
 import shutil
 import pandas as pd
 from collections import defaultdict
+import re
 
 def load_config(config_file):
     """Load configuration file."""
@@ -713,33 +714,39 @@ def map_tax_to_feat_table(logger, feat_table, final_tax_tsv, outdir):
 
     return feat_tab_no_ids_out_tsv
 
-def build_blank_mapping_dicts(blank_map):
-    """Read metadata and pair sample replicates with extraction blank replicates. Return as a dict."""
+def parse_blanks(blank_map):
+    """Pair field blanks with corresponding samples. Collect list of extraction blanks and list of pcr negatives."""
     eblanks = []
+    pcrnegs = []
     fblank_dict = defaultdict(list)
     with open(blank_map) as f:
         f.readline() # ignore header
         for line in f.readlines():
-            sam_id, eb, fb = line.strip().split("\t") # unpack values from metadata
+            sam_id, eb, neg, fb = line.strip().split("\t") # unpack values from metadata
             if eb not in eblanks:
                 if eb == "NA":
                     continue
                 eblanks.append(eb)
+            if neg not in pcrnegs:
+                if neg == "NA":
+                    continue
+                pcrnegs.append(neg)
             if sam_id not in fblank_dict[fb]:
                 fblank_dict[fb].append(sam_id)
 
-    return eblanks, fblank_dict
+    return eblanks, pcrnegs, fblank_dict
 
 def sum_replicates(feat_tab):
     """Split input dataframe into samples with replicates and singletons. Sum read counts across replicates. Concatenate and return dereplicated dataframe."""
     rep_ids = feat_tab.columns
     replicated_sams = rep_ids[rep_ids.str.contains("rep")] # pull out which samples have replicates
+
     feat_tab_reps = feat_tab[replicated_sams] # get samples with replicates
     feat_tab_non_reps = feat_tab.drop(replicated_sams, axis=1) # get samples without replicates
 
     sam_ids = defaultdict(list)
     for rep in feat_tab_reps.columns: # map replicates to sample prefixes
-        sam = rep[:-5]
+        sam = re.sub("-rep.*$", "", rep) # get rid of replicate suffix
         sam_ids[sam].append(rep) # store sample id with list of its replicates
 
     final_tab_cols = {}
@@ -761,17 +768,34 @@ def sum_replicates(feat_tab):
 
 #     return feat_tab_drop_low_abun
 
-def filter_eblanks(logger, ftab, ebs, outdir):
+def filter_negatives(logger, ftab, ebs, pcrns, outdir):
     """Subtract extraction blank counts from corresponding samples."""
     eblank_counts = ftab[[x for x in ebs if x in ftab.columns]]
-    max_counts = eblank_counts.max(axis=1)
+    eb_max_counts = eblank_counts.max(axis=1)
 
-    ftab_no_eblanks = ftab.drop(eblank_counts.columns, axis=1)
-    ftab_minus_eblanks = ftab_no_eblanks.sub(max_counts, axis=0).clip(lower=0)
+    pcrneg_counts = ftab[[x for x in pcrns if x in ftab.columns]]
+    pcrn_max_counts = pcrneg_counts.max(axis=1)
 
-    ftab_minus_eblanks_out = outdir / "ftab_minus_eblank.tsv"
-    ftab_minus_eblanks.to_csv(ftab_minus_eblanks_out, sep="\t")
-    logger.info(f"Subtracted eblank reads and wrote out to {ftab_minus_eblanks_out}")
+    all_negative_counts = pd.concat([eblank_counts, pcrneg_counts], axis=1)
+    all_negative_counts.to_csv(outdir / "ftab_negative_samples.tsv", sep="\t")
+
+    pos_counts = ftab[[x for x in ftab.columns if "pos" in x]]
+    pos_counts.to_csv(outdir / "ftab_pos_samples.tsv", sep="\t")
+
+    cols_to_drop = list(eblank_counts) + list(pcrneg_counts) + list(pos_counts)
+
+    ftab_drop_negatives = ftab.drop(cols_to_drop, axis=1)
+
+    ftab_minus_negatives = (
+        ftab_drop_negatives
+        .sub(eb_max_counts, axis=0) # subtract max counts for each taxon detected in extraction blanks
+        .sub(pcrn_max_counts, axis=0) # ditto for pcr negatives
+        .clip(lower=0) # drop counts less than zero
+    )
+
+    ftab_minus_negatives_out = outdir / "ftab_minus_negatives.tsv"
+    ftab_minus_negatives.to_csv(ftab_minus_negatives_out, sep="\t")
+    logger.info(f"Subtracted eblank reads and wrote out to {ftab_minus_negatives_out}")
 
     # ftab_minus_eblank = pd.DataFrame()
     # no_eblank_reps = []
@@ -788,7 +812,7 @@ def filter_eblanks(logger, ftab, ebs, outdir):
     # ftab_eb_clipped.to_csv(ftab_eb_clipped_out, sep="\t")
     # logger.info(f"Subtracted eblank reads and wrote out to {ftab_eb_clipped_out}")
 
-    return ftab_minus_eblanks
+    return ftab_minus_negatives
 
 def filter_fblanks(logger, ftab, fblank_dict, outdir):
     """Subtract field blank counts from corresponding samples."""
@@ -797,11 +821,11 @@ def filter_fblanks(logger, ftab, fblank_dict, outdir):
         if fb in ftab.columns:
             just_fblank_sams = pd.concat([just_fblank_sams, ftab[fb]], axis=1)
     just_fblank_sams.index.rename("Taxon", inplace=True)
-    just_fblank_sams_out = outdir / "ftab_just_fblanks.tsv"
+    just_fblank_sams_out = outdir / "ftab_fblank_samples.tsv"
     just_fblank_sams.to_csv(just_fblank_sams_out, sep="\t")
     logger.info(f"Wrote out just field blank samples to {just_fblank_sams_out}")
 
-    ftab_minus_fblank = pd.DataFrame()
+    ftab_minus_fblanks = pd.DataFrame()
     no_fblank_sams = []
     for k, v in fblank_dict.items():
         if k not in ftab:
@@ -810,11 +834,11 @@ def filter_fblanks(logger, ftab, fblank_dict, outdir):
             subtracted_fblank = ftab[skip_fblanks]
         else:
             subtracted_fblank = ftab[v].sub(ftab[k], axis=0)
-        ftab_minus_fblank = pd.concat([ftab_minus_fblank, subtracted_fblank], axis=1)
+        ftab_minus_fblanks = pd.concat([ftab_minus_fblanks, subtracted_fblank], axis=1)
 
-    ftab_fb_clipped = ftab_minus_fblank.clip(lower=0) # set values < 0 to 0
+    ftab_fb_clipped = ftab_minus_fblanks.clip(lower=0) # set values < 0 to 0
     ftab_pos_counts = ftab_fb_clipped[ftab_fb_clipped.sum(axis=1) > 0]
-    ftab_pos_out = outdir / "ftab_minus_fblank.tsv"
+    ftab_pos_out = outdir / "ftab_minus_fblanks.tsv"
     ftab_pos_counts.to_csv(ftab_pos_out, sep="\t")
     logger.info(f"Subtracted fblank reads and wrote out to {ftab_pos_out}")
 
@@ -824,16 +848,16 @@ def decontam(logger, feat_tab, blank_metadata, contams, outdir):#, final_out):
     """Subtract reads from extraction and field blanks."""
     logger.info("Starting decontamination")
     ftab_df = pd.read_csv(feat_tab, sep="\t", index_col="Taxon")
-    eblanks, fblank_dict = build_blank_mapping_dicts(blank_metadata)
+    eblanks, pcrnegs, fblank_dict = parse_blanks(blank_metadata)
 
     ftab_derep_df = sum_replicates(ftab_df)
     ftab_derep_df_out = outdir / "full_derep_ftab.tsv"
     ftab_derep_df.to_csv(ftab_derep_df_out, sep="\t")
     logger.info(f"Wrote out summed replicates to {ftab_derep_df_out}")
 
-    ftab_minus_eblank = filter_eblanks(logger, ftab_derep_df, eblanks, outdir)
+    ftab_minus_negatives = filter_negatives(logger, ftab_derep_df, eblanks, pcrnegs, outdir)
 
-    ftab_minus_fblank = filter_fblanks(logger, ftab_minus_eblank, fblank_dict, outdir)
+    ftab_minus_fblanks = filter_fblanks(logger, ftab_minus_negatives, fblank_dict, outdir)
 
     # zero_counts = ftab_minus_fblank[ftab_minus_fblank.sum(axis=1) < 1].index # get taxa that now have zero counts across all samples
     # ftab_drop_zeros = ftab_minus_fblank.drop(zero_counts, axis=0) # drop these taxa
@@ -841,11 +865,11 @@ def decontam(logger, feat_tab, blank_metadata, contams, outdir):#, final_out):
     # ftab_drop_zeros.to_csv(ftab_drop_zeros_out, sep="\t")
     # logger.info(f"Dropped taxa with zero counts and wrote out to {ftab_drop_zeros_out}")
 
-    just_contams = ftab_minus_fblank[ftab_minus_fblank.index.isin(contams)]
+    just_contams = ftab_minus_fblanks[ftab_minus_fblanks.index.isin(contams)]
     just_contams.to_csv(outdir / "feat_tab_contams.tsv", sep="\t")
     just_contams.sum(axis=1).to_csv(outdir / "contam_totals.tsv", sep="\t")
 
-    ftab_drop_contams = ftab_minus_fblank[~ftab_minus_fblank.index.isin(contams)] # drop contaminants
+    ftab_drop_contams = ftab_minus_fblanks[~ftab_minus_fblanks.index.isin(contams)] # drop contaminants
     ftab_drop_contams_out = outdir / "ftab_drop_contams.tsv"
     ftab_drop_contams.to_csv(ftab_drop_contams_out, sep="\t")
     logger.info(f"Dropped likley contaminants and wrote out to {ftab_drop_contams_out}")
@@ -899,7 +923,7 @@ def generate_sum_stats(outfile, n, outdir):
     bayes_asvs = line_count(outdir / "bayes" / "nb_retained_tax.tsv")
     blast_asvs = line_count(outdir / "blast" / "blast_retained_tax.tsv")
     total_asvs = line_count(outdir / "mapping_files" / "final_tax.tsv")
-    after_blanks = line_count(outdir / "decontam" / "ftab_minus_fblank.tsv")
+    after_blanks = line_count(outdir / "decontam" / "ftab_minus_fblanks.tsv")
     after_contams = line_count(outdir / "decontam" / "ftab_drop_contams.tsv")
     after_abun = line_count(outdir / "filter_abun" / f"hits_greater_than_{n}_abun.tsv")
     final_count = line_count(outdir / "filter_abun" / "unique_hits.tsv")

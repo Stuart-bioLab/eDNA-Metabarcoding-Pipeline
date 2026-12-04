@@ -19,8 +19,8 @@ def get_args():
     )
 
     parser.add_argument(
-        "-e", "--eblanks",
-        help="Extraction blank map",
+        "-e", "--negatives",
+        help="extraction and pcr negative map",
         default="all_sample_metadata.xlsx"
     )
 
@@ -123,8 +123,6 @@ def get_filepaths(study_ids, infile):
             continue
         if prefix in study_ids:
             filepath_dict[prefix].append(filepath.strip())
-        if prefix.startswith("neg"):
-            filepath_dict[prefix].append(filepath.strip())
         if prefix.startswith("pos"):
             filepath_dict[prefix].append(filepath.strip())
 
@@ -163,43 +161,49 @@ def read_replicate_ids(infile):
 
     return replicate_id_list
 
-def build_extraction_map(infile, id_list, study, outdir):
+def build_negative_map(infile, id_list, study, outdir):
     """Write file mapping each sample to its extraction blank. Then, build map from sample id to eblank id for building manifest."""
     df = pd.read_excel(infile)
+
     target_samples = df["Sample ID"].isin(id_list) # only get samples from the target study
     subset_df = df[target_samples]
-    extr_blank_map_df = subset_df[["Sample ID", "Extraction Negative"]] # just want sample ID and its eblank
 
-    tmpfile = outdir / "tmp_eblank_file.tsv"
-    extr_blank_map_df.fillna("NA").to_csv(tmpfile, sep="\t", index=False, header=["replicate-id", "extraction-blank-replicate-id"])
+    extr_blank_map_df = subset_df[["Sample ID", "Extraction Negative", "PCR Negative"]] # get eblank and pcr negative for each sample
 
-    outfile = outdir / f"{study}_extraction_blank_map.tsv"
+    tmpfile = outdir / "tmp_negative_file.tsv"
+    extr_blank_map_df.fillna("NA").to_csv(tmpfile, sep="\t", index=False, header=["replicate-id", "extraction-blank-replicate-id", "pcr-negative-replicate-id"]) # write negative info here so it can be ported over to the new subset negative map
+
+    outfile = outdir / f"{study}_negative_map.tsv"
     written_sam_ids = [] # store visited sample ids here
-    eblank_sam_ids = [] # store unique eblank ids here for manifest appending
+    neg_sam_ids = [] # store unique negative ids here for manifest appending
     with open(outfile, "w") as f:
-        f.write("sample-id\teblank-id\n")
+        f.write("sample-id\teblank-id\tpcrneg-id\n")
         with open(tmpfile, "r") as t:
             t.readline()
             for line in t.readlines():
-                sam_id, eb = [re.sub("-rep.*$", "", x) for x in line.strip().split("\t")] # unpack and remove replicate number
-                if eb not in eblank_sam_ids:
-                    eblank_sam_ids.append(eb)
+                cols = [x for x in line.strip().split("\t")]
+                sam_id, eb = [re.sub("-rep.*$", "", x) for x in cols[:2]] # unpack and remove replicate number
+                neg = cols[2].split("-")[0] # remove number on the end
+                if eb not in neg_sam_ids:
+                    neg_sam_ids.append(eb)
+                if neg not in neg_sam_ids:
+                    neg_sam_ids.append(neg)
                 if sam_id not in written_sam_ids: # don't repeat sample ids
-                    f.write(f"{sam_id}\t{eb}\n")
+                    f.write(f"{sam_id}\t{eb}\t{neg}\n")
                     written_sam_ids.append(sam_id)
         missed_ids = [x for x in id_list if x not in written_sam_ids] # get ids that aren't in the eb metadata
         for i in missed_ids:
             sam_id = re.sub("-rep.*$", "", i)
             if sam_id not in written_sam_ids:
-                f.write(f"{sam_id}\tNA\n")
+                f.write(f"{sam_id}\tNA\tNA\n")
                 written_sam_ids.append(sam_id)
 
-    return eblank_sam_ids, outfile
+    return neg_sam_ids, outfile
 
-def append_extraction_blanks(input_manif, eblank_metadata, reads_list, study, outdir):
+def append_negatives(input_manif, negative_metadata, reads_list, study, outdir):
     """Append extraction blanks to manifest so they can be run alongside regular samples."""
     rep_id_list = read_replicate_ids(input_manif)
-    sam_list, eblank_map = build_extraction_map(eblank_metadata, rep_id_list, study, outdir)
+    sam_list, negative_map = build_negative_map(negative_metadata, rep_id_list, study, outdir)
 
     with open(reads_list, "r") as f:
         f.readline()
@@ -222,9 +226,9 @@ def append_extraction_blanks(input_manif, eblank_metadata, reads_list, study, ou
                     m.write(f"{rep_id}\t{fpath}\t{rpath}\n")
                     seen_rep_ids.append(rep_id)
 
-    return eblank_map
+    return negative_map
 
-def build_replicate_metadata(fb_file, eb_file, study, outdir):
+def build_replicate_metadata(fb_file, neg_file, study, outdir):
     """Compine extraction blank and field blank maps into one metadata file."""
     fblank_dict = {}
     with open(fb_file, "r") as f:
@@ -235,16 +239,16 @@ def build_replicate_metadata(fb_file, eb_file, study, outdir):
 
     outfile = outdir / f"final_{study}_blank_metadata.tsv"
     with open(outfile, "w") as o:
-        o.write("sample-id\textraction-blank-id\tfield-blank-id\n")
-        with open(eb_file, "r") as e:
-            e.readline()
-            for line in e.readlines():
-                sam_id, eb = line.strip().split("\t")
+        o.write("sample-id\textraction-blank-id\tpcr-negative-id\tfield-blank-id\n")
+        with open(neg_file, "r") as n:
+            n.readline()
+            for line in n.readlines():
+                sam_id, eb, neg = line.strip().split("\t")
                 if sam_id not in fblank_dict.keys():
                     fb = "NA"
                 else:
                     fb = fblank_dict[sam_id]
-                o.write(f"{sam_id}\t{eb}\t{fb}\n")
+                o.write(f"{sam_id}\t{eb}\t{neg}\t{fb}\n")
 
     return
 
@@ -254,7 +258,7 @@ def main():
     reads_list = args.file
     study = args.study
     metadata = args.metadata
-    blank_map = args.eblanks
+    negative_map = args.negatives
 
     studies = ["DamBaseline", "JuneJulyTemporal", "EbonyTemporal", "Filter_5.0v0.45", "FoxSurvey", "AllSamples"]
 
@@ -290,9 +294,9 @@ def main():
     fblank_map_file = group_by_field_blank(meta_study_df, full_meta_df, study, outdir)
 
     study_manif = write_sample_manifest(study_ids, reads_list, study, outdir)
-    eblank_map_file = append_extraction_blanks(study_manif, blank_map, reads_list, study, outdir)
+    negative_map_file = append_negatives(study_manif, negative_map, reads_list, study, outdir)
 
-    build_replicate_metadata(fblank_map_file, eblank_map_file, study, outdir)
+    build_replicate_metadata(fblank_map_file, negative_map_file, study, outdir)
 
 if __name__ == "__main__":
     main()
