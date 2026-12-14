@@ -702,7 +702,10 @@ def map_tax_to_feat_table(logger, feat_table, final_tax_tsv, outdir):
     feat_tab_assigned.to_csv(feat_tab_assigned_out_tsv, sep="\t") # write out assigned tsv
     logger.info(f"wrote feat table with best assignment to {feat_tab_assigned_out_tsv}")
 
-    feat_tab_no_ids = feat_tab_assigned.drop("Unassigned", axis=0) # drop rows where the ASV was not assigned
+    try:
+        feat_tab_no_ids = feat_tab_assigned.drop("Unassigned", axis=0) # drop rows where the ASV was not assigned
+    except KeyError:
+        feat_tab_no_ids = feat_tab_assigned # if all ASVs were assigned, don't try to drop anything
     feat_tab_no_ids_out_tsv = outdir / "feat_tab_no_ids.tsv"
     feat_tab_no_ids.to_csv(feat_tab_no_ids_out_tsv, sep="\t")
     logger.info(f"wrote feat table without unassigned ASVS to {feat_tab_no_ids_out_tsv}")
