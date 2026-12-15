@@ -253,6 +253,7 @@ def prune_manifest(input_manif, study, outdir):
                 pruned_samples.append("\t".join([rep_id, left_sam, right_sam]))
 
     with open(final_manif, "w") as f:
+        f.write(f"sample-id\tforward-absolute-filepath\treverse-absolute-filepath\n")
         for line in pruned_samples:
             f.write(f"{line}\n")
 
