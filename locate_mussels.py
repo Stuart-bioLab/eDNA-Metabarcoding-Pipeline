@@ -1,0 +1,295 @@
+# Collect samples. Generate manifest and blank map
+
+import sys
+import argparse
+import pandas as pd
+from pathlib import Path
+import re
+from collections import defaultdict
+import shutil
+import numpy as np
+
+def get_args():
+    """Parse command line arguments."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "-m", "--metadata",
+        help="Input metadata",
+        default="LIVE_FoxRiver_eDNA_Field_Data_Clean.xlsx"
+    )
+
+    parser.add_argument(
+        "-e", "--negatives",
+        help="extraction and pcr negative map",
+        default="all_sample_metadata.xlsx"
+    )
+
+    parser.add_argument(
+        "-d", "--data",
+        help="Path to dir containing sequence read files."
+    )
+
+    parser.add_argument(
+        "-s", "--study",
+        help="Target study to subset reads for."
+    )
+
+    parser.add_argument(
+        "-f", "--file",
+        help="Provide tsv mapping read prefix to filepath."
+    )
+
+    parser.add_argument(
+        "--mussels",
+        action="store_true",
+        help="Get mussel samples only. Ignore mussel samples otherwise."
+    )
+    
+    args = parser.parse_args()
+    return args
+
+def subset_metadata(metadata, study, outdir):
+    """Subset metadata for target study. Return subset DataFrame and sample names for study."""
+    meta_df = pd.read_excel(metadata) # read in excel file
+    unnamed_cols = meta_df.columns[meta_df.columns.str.startswith("Unnamed")] # find unnamed columns (i don't know why they're here)
+    meta_df.drop(unnamed_cols, axis=1, inplace=True) # drop unnamed cols
+
+    if study != "AllSamples": # don't subset if looking at all samples
+        meta_subset_df = meta_df[~meta_df[study].isna()] # subset dataframe for samples in target study
+    else:
+        meta_subset_df = meta_df
+
+    meta_subset_df.to_csv(outdir / f"{study}_subset_metadata.tsv", sep="\t", index=False) # write out maybe i'll want to look at this idk
+
+    sam_ids = list(meta_subset_df["Sample ID"]) # get list of sample names from study
+    no_nan_sam_ids = [x for x in sam_ids if x is not np.nan]
+
+    return meta_subset_df, no_nan_sam_ids
+
+def find_read_files(data, mussels, outdir):
+    """Search input dir for fastq files. Write out each read file paired with its prefix."""
+    if not mussels:
+        exclude_dirs = {"trimmed", "mussel", "$RECYCLE.BIN", "extra", "mitogenome_extra", "trimmed_fastq"} # ignore these directories for now
+        read_paths = [ # get all fastq files from all subdirs
+            p.resolve()
+            for p in sorted(Path(data).rglob("*.fastq.gz")) # recursively extract all fastq files
+            if exclude_dirs.isdisjoint(p.parts) # exclude paths that include above directories
+            and "mussel" not in p.name
+        ]
+    
+    else:
+        exclude_dirs = {"BenMoginot", "RichaPatel"}
+        read_paths = [
+            p.resolve()
+            for p in sorted(Path(data).rglob("*.fastq.gz"))
+            if exclude_dirs.isdisjoint(p.parts)
+            and "mussel" in p.name
+            and "Fox" not in p.name
+        ]
+
+    outfile = outdir / "read_filepath_list.tsv"
+    with open(outfile, "w") as f:
+        f.write(f"read-prefix\tread-filepath\n") # header
+        for p in read_paths: # iterate over all fastq files found by rglob
+            split_path = p.name.split("_") # split just the name of the read file
+            prefix = split_path[1] if split_path[0].startswith("SP") else split_path[0] # get prefix, dropping SP-## if necessary
+            prefix_no_rep = re.sub("-rep.", "", prefix) # remove replicate number from prefix so its easier to match with metadata
+            f.write(f"{prefix_no_rep}\t{str(p)}\n") # write prefix and filepath
+    
+    return outfile  
+
+def get_filepaths(study_ids, infile, mussels):
+    """Create dict that groups all read filepaths with their corresponding fastq prefix."""
+    with open(infile, "r") as f:
+        f.readline()
+        lines = f.readlines()
+
+    filepath_dict = defaultdict(list) # prefix: [read filepaths]
+    for l in lines:
+        prefix, filepath = l.split("\t")
+        if mussels:
+            prefix = re.sub(r"(-|fall)?mussel", "", prefix)
+        if prefix in study_ids:
+            filepath_dict[prefix].append(filepath.strip())
+    
+    return filepath_dict
+
+def write_sample_manifest(study_ids, reads_list, study, mussels, outdir):
+    """Generate manifest file containing read filepaths for all available samples in target study"""
+    filepath_dict = get_filepaths(study_ids, reads_list, mussels)
+
+    outfile = outdir / f"{study}_manifest.tsv"
+    seen_rep_ids = [] # store replicate ids here so we don't enter duplicates into the manifest
+    with open(outfile, "w") as f:
+        f.write("sample-id\tforward-absolute-filepath\treverse-absolute-filepath\n")
+        for v in filepath_dict.values():
+            sorted_filepaths = sorted(v)
+            for i in range(0, len(sorted_filepaths), 2):
+                forward_path = sorted_filepaths[i]
+                reverse_path = sorted_filepaths[i+1]
+                split_file_name = forward_path.split("/")[-1].split("_")
+                replicate_id = split_file_name[1] if split_file_name[0].startswith("SP") else split_file_name[0]
+                if replicate_id not in seen_rep_ids:
+                    f.write(f"{replicate_id}\t{forward_path}\t{reverse_path}\n")
+                    seen_rep_ids.append(replicate_id)
+    
+    return outfile
+
+def group_by_field_blank(df, study, mussels, outdir):
+    """Write out file showing which field blank each sample was collected with."""
+    df_groupby_date = df.groupby("Date Collected")["Sample ID"].apply(list) # attribute a list of samples collected to each date
+    date_dict = df_groupby_date.to_dict() # convert to a dict where timestamp: [samples collected]
+
+    fblank_date_dict = defaultdict(lambda: {"fblank": "NA", "sams": None})
+    for date, sams in date_dict.items():
+        fblank_date_dict[date]["sams"] = list(set(sams))
+        fblank = next((x for x in sams if "FB" in x), None)
+        if fblank:
+            fblank_date_dict[date]["fblank"] = fblank
+            fblank_date_dict[date]["sams"].remove(fblank)
+
+    outfile = outdir / f"{study}_field_blank_map.tsv"
+    with open(outfile, "w") as f:
+        f.write(f"sample-id\t{study}-field-blank-id\tdate-collected\n")
+        for k, v in fblank_date_dict.items():
+            date = f"{k.month}/{k.day}/{k.year}" # reformat date
+            fblank = v["fblank"]
+            sams = v["sams"]
+            if not mussels:
+                for sam_id in sams:
+                    f.write(f"{sam_id}\t{fblank}\t{date}\n")
+            else:
+                if not fblank == "NA":
+                    fblank += "-mussel"
+                for sam_id in sams:
+                    sam_id += "-mussel"
+                    f.write(f"{sam_id}\t{fblank}\t{date}\n")
+
+    return outfile
+
+def read_replicate_ids(infile):
+    """Extract all replicate IDs from sample manifest."""
+    replicate_id_list = []
+    with open(infile, "r") as f:
+        f.readline()
+        for line in f.readlines():
+            repid = line.split("\t")[0]
+            if repid not in replicate_id_list:
+                replicate_id_list.append(repid)
+
+    return replicate_id_list
+
+def get_negatives(ids, meta, mussels):
+    neg_df = pd.read_excel(meta)
+    neg_subset = neg_df[neg_df["Sample ID"].isin(ids)]
+
+    neg_dict = {}
+
+    eblanks = list(neg_subset["Extraction Negative"].dropna().unique())
+    eblanks = [re.sub("-rep.", "", x) for x in eblanks]
+    
+    neg_dict["eblanks"] = list(set(eblanks))
+
+    pcrnegs = neg_subset["PCR Negative"].dropna().unique()
+    pcrnegs = [re.sub("-.*$", "", x) for x in pcrnegs]
+
+    neg_dict["pcrnegs"] = list(set(pcrnegs))
+    
+    neg_list = eblanks + pcrnegs
+
+    return neg_dict, neg_list
+
+def append_negatives(input_manif, negative_metadata, reads_list, study, mussels, outdir):
+    """Append extraction blanks to manifest so they can be run alongside regular samples."""
+    rep_id_list = read_replicate_ids(input_manif)
+    neg_dict, neg_list = get_negatives(rep_id_list, negative_metadata, mussels)
+
+    final_manif = outdir / f"final_{study}_manifest.tsv"
+    shutil.copy(input_manif, final_manif)
+
+    neg_filepath_dict = defaultdict(list)
+    with open(reads_list, "r") as f:
+        f.readline()
+        for line in f.readlines():
+            sam_id, filepath = line.strip().split("\t")
+            if sam_id in neg_list:
+                file_name = filepath.split("/")[-1].split("_")
+                rep_id = file_name[1] if "SP" in file_name[0] else file_name[0]
+                neg_filepath_dict[rep_id].append(filepath)
+    
+    with open(final_manif, "a") as f:
+        for rep_id, v in neg_filepath_dict.items():
+            filepaths = "\t".join(v[:2])
+            f.write(f"{rep_id}\t{filepaths}\n")
+
+    return neg_dict
+
+def build_blank_metadata(fb_file, neg_dict, study, outdir):
+    """Compine extraction blank and field blank maps into one metadata file."""
+    fblank_lines = []
+    with open(fb_file, "r") as f:
+        f.readline()
+        for line in f.readlines():
+            fblank_lines.append(line.split("\t")[:2])
+
+    outfile = outdir / f"final_{study}_blank_metadata.tsv"
+    with open(outfile, "w") as f:
+        f.write("sample-id\tfield-blank-id\textraction-blank\tpcr-negative\n")
+        for sam, fb in fblank_lines:
+            f.write(f"{sam}\t{fb}\tN\tN\n")
+        for eb in neg_dict["eblanks"]:
+            f.write(f"{eb}\tNA\tY\tN\n")
+        for pn in neg_dict["pcrnegs"]:
+            f.write(f"{pn}\tNA\tN\tY\n")
+
+    return
+
+def main():
+    args = get_args()
+    data = args.data
+    reads_list = args.file
+    study = args.study
+    metadata = args.metadata
+    negative_map = args.negatives
+    mussels = args.mussels
+
+    studies = ["DamBaseline", "JuneJulyTemporal", "EbonyTemporal", "Filter_5.0v0.45", "FoxSurvey"]
+
+    if study == "d":
+        study = "DamBaseline"
+    if study == "j":
+        study = "JuneJulyTemporal"
+    if study == "e":
+        study = "EbonyTemporal"
+    if study == "f":
+        study = "Filter_5.0v0.45"
+    if study == "s":
+        study = "FoxSurvey"
+
+    if study not in studies:
+        print("Possible studies include", end=" ")
+        print(", ".join(studies))
+        sys.exit(1)
+
+    outdir = Path("sample_mapping_files") / study
+    outdir.mkdir(exist_ok=True, parents=True)
+    meta_study_df, study_ids = subset_metadata(metadata, study, outdir)
+    
+    if not reads_list:
+        if data:
+            reads_list = find_read_files(data, mussels, outdir)
+        else:
+            if not reads_list:
+                print("Supply path to data dir.")
+                sys.exit(1)
+    
+    study_manif = write_sample_manifest(study_ids, reads_list, study, mussels, outdir)
+
+    fblank_map_file = group_by_field_blank(meta_study_df, study, mussels, outdir)
+
+    neg_dict = append_negatives(study_manif, negative_map, reads_list, study, mussels, outdir)
+
+    build_blank_metadata(fblank_map_file, neg_dict, study, outdir)
+
+if __name__ == "__main__":
+    main()
