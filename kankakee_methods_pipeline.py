@@ -725,17 +725,14 @@ def parse_blanks(blank_map):
     with open(blank_map) as f:
         f.readline() # ignore header
         for line in f.readlines():
-            sam_id, eb, neg, fb = line.strip().split("\t") # unpack values from metadata
-            if eb not in eblanks:
-                if eb == "NA":
-                    continue
-                eblanks.append(eb)
-            if neg not in pcrnegs:
-                if neg == "NA":
-                    continue
-                pcrnegs.append(neg)
-            if sam_id not in fblank_dict[fb]:
-                fblank_dict[fb].append(sam_id)
+            sam_id, fb, is_eb, is_neg = line.strip().split("\t") # unpack values from metadata
+            if is_eb == "Y":
+                eblanks.append(sam_id)
+            elif is_neg == "Y":
+                pcrnegs.append(sam_id)
+            else:
+                if sam_id not in fblank_dict[fb]:
+                    fblank_dict[fb].append(sam_id)
 
     return eblanks, pcrnegs, fblank_dict
 
@@ -749,7 +746,7 @@ def sum_replicates(feat_tab):
 
     sam_ids = defaultdict(list)
     for rep in feat_tab_reps.columns: # map replicates to sample prefixes
-        sam = re.sub("-rep.*$", "", rep) # get rid of replicate suffix
+        sam = re.sub("-rep.", "", rep) # get rid of replicate suffix
         sam_ids[sam].append(rep) # store sample id with list of its replicates
 
     final_tab_cols = {}
@@ -761,15 +758,6 @@ def sum_replicates(feat_tab):
     final_tab_df = pd.concat([feat_tab_derep, feat_tab_non_reps], axis=1) # join dereped sampled with singletons
 
     return final_tab_df
-
-# def filter_by_abundance(feat_tab, n):
-#     """Drop taxa whose read counts account for less than n% of relative abundance."""
-#     sample_totals = feat_tab.sum(axis=0)
-#     feat_tab_filt_abun = feat_tab.div(sample_totals, axis=1)
-#     taxa_greater_than_n_abun = (feat_tab_filt_abun > n).sum(axis=1) > 0
-#     feat_tab_drop_low_abun = feat_tab[taxa_greater_than_n_abun]
-
-#     return feat_tab_drop_low_abun
 
 def filter_negatives(logger, ftab, ebs, pcrns, outdir):
     """Subtract extraction blank counts from corresponding samples."""
@@ -823,21 +811,26 @@ def filter_fblanks(logger, ftab, fblank_dict, outdir):
     for fb in list(fblank_dict.keys()):
         if fb in ftab.columns:
             just_fblank_sams = pd.concat([just_fblank_sams, ftab[fb]], axis=1)
+
     just_fblank_sams.index.rename("Taxon", inplace=True)
     just_fblank_sams_out = outdir / "ftab_fblank_samples.tsv"
     just_fblank_sams.to_csv(just_fblank_sams_out, sep="\t")
     logger.info(f"Wrote out just field blank samples to {just_fblank_sams_out}")
 
-    ftab_minus_fblanks = pd.DataFrame()
-    no_fblank_sams = []
-    for k, v in fblank_dict.items():
-        if k not in ftab:
-            skip_fblanks = [x for x in v if "FB" not in x] # don't add fblanks to final feat tab
-            no_fblank_sams += skip_fblanks
-            subtracted_fblank = ftab[skip_fblanks]
-        else:
-            subtracted_fblank = ftab[v].sub(ftab[k], axis=0)
-        ftab_minus_fblanks = pd.concat([ftab_minus_fblanks, subtracted_fblank], axis=1)
+    ftab_minus_fblanks = pd.DataFrame() # dataframe with dropped field blanks and subtracted sample counts where applicable
+    for fb in just_fblank_sams:
+        sams = [x for x in fblank_dict[fb] if x in ftab] # make sure samples from dict exist in ftab
+        sams_minus_fblank = ftab[sams].sub(ftab[fb], axis=0) # subtract fblank counts from corresponding sams
+        ftab_minus_fblanks = pd.concat([ftab_minus_fblanks, sams_minus_fblank], axis=1) # append new sample counts to new dataframe
+    remaining_sams = [x for x in ftab if x not in ftab_minus_fblanks and x not in just_fblank_sams] # grab samples that were not processed (had no field blank)
+    ftab_minus_fblanks = pd.concat([ftab_minus_fblanks, ftab[remaining_sams]], axis=1) # add unprocessed sams to the new dataframe
+        # if k not in ftab:
+        #     skip_fblanks = [x for x in v if "FB" not in x] # don't add fblanks to final feat tab
+        #     no_fblank_sams += skip_fblanks
+        #     subtracted_fblank = ftab[skip_fblanks]
+        # else:
+        #     subtracted_fblank = ftab[v].sub(ftab[k], axis=0)
+        # ftab_minus_fblanks = pd.concat([ftab_minus_fblanks, subtracted_fblank], axis=1)
 
     ftab_fb_clipped = ftab_minus_fblanks.clip(lower=0) # set values < 0 to 0
     ftab_pos_counts = ftab_fb_clipped[ftab_fb_clipped.sum(axis=1) > 0]
@@ -918,7 +911,12 @@ def line_count(current_file):
 
     num_lines = result.stdout.split(" ")[0]
 
-    return str(int(num_lines) - 1)
+    if not num_lines:
+        final_count = "N/A"
+    else:
+        final_count = str(int(num_lines) - 1)
+
+    return final_count
 
 def generate_sum_stats(outfile, n, outdir):
     dada2_asvs = line_count(outdir / "mapping_files" / "feat_table.tsv")
