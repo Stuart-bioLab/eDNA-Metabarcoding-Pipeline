@@ -8,6 +8,7 @@ import re
 from collections import defaultdict
 import shutil
 import numpy as np
+import subprocess
 
 def get_args():
     """Parse command line arguments."""
@@ -204,8 +205,8 @@ def append_negatives(input_manif, negative_metadata, reads_list, study, mussels,
     rep_id_list = read_replicate_ids(input_manif)
     neg_dict, neg_list = get_negatives(rep_id_list, negative_metadata, mussels)
 
-    final_manif = outdir / f"final_{study}_manifest.tsv"
-    shutil.copy(input_manif, final_manif)
+    neg_manif = outdir / f"{study}_manifest_with_negatives.tsv"
+    shutil.copy(input_manif, neg_manif)
 
     neg_filepath_dict = defaultdict(list)
     with open(reads_list, "r") as f:
@@ -217,12 +218,45 @@ def append_negatives(input_manif, negative_metadata, reads_list, study, mussels,
                 rep_id = file_name[1] if "SP" in file_name[0] else file_name[0]
                 neg_filepath_dict[rep_id].append(filepath)
     
-    with open(final_manif, "a") as f:
+    with open(neg_manif, "a") as f:
         for rep_id, v in neg_filepath_dict.items():
             filepaths = "\t".join(v[:2])
             f.write(f"{rep_id}\t{filepaths}\n")
 
-    return neg_dict
+    return neg_dict, neg_manif
+
+def prune_manifest(input_manif, study, outdir):
+    """If any files in a pair are empty, throw the pair out."""
+    final_manif = outdir / f"final_{study}_manifest.tsv"
+
+    pruned_samples = []
+    with open(input_manif, "r") as f:
+        f.readline()
+        for line in f.readlines():
+            rep_id, left_sam, right_sam = line.strip().split("\t")
+
+            result = subprocess.run( # count lines in both samples
+                ["wc", "-l", left_sam, right_sam],
+                capture_output=True,
+                text=True
+            )
+
+            num_lines = [ # get the number of lines in each sample
+                int(x.strip().split(" ")[0])
+                for x in
+                result.stdout.split("\n")[:2]
+            ]
+
+            if any([x < 1 for x in num_lines]): # if either sample is empty, skip it
+                continue
+            else:
+                pruned_samples.append("\t".join([rep_id, left_sam, right_sam]))
+
+    with open(final_manif, "w") as f:
+        for line in pruned_samples:
+            f.write(f"{line}\n")
+
+    return
 
 def build_blank_metadata(fb_file, neg_dict, study, outdir):
     """Compine extraction blank and field blank maps into one metadata file."""
@@ -287,7 +321,9 @@ def main():
 
     fblank_map_file = group_by_field_blank(meta_study_df, study, mussels, outdir)
 
-    neg_dict = append_negatives(study_manif, negative_map, reads_list, study, mussels, outdir)
+    neg_dict, neg_manif = append_negatives(study_manif, negative_map, reads_list, study, mussels, outdir)
+
+    prune_manifest(neg_manif, study, outdir)
 
     build_blank_metadata(fblank_map_file, neg_dict, study, outdir)
 
