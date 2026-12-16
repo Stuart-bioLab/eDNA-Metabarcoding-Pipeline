@@ -181,7 +181,17 @@ def read_replicate_ids(infile):
     return replicate_id_list
 
 def get_negatives(ids, meta, mussels):
-    neg_df = pd.read_excel(meta)
+    file_ext = meta.split(".")[-1]
+    if file_ext == "xlsx":
+        neg_df = pd.read_excel(meta)
+    elif file_ext == "csv":
+        neg_df = pd.read_csv(meta)
+    elif file_ext == "tsv":
+        neg_df = pd.read_csv(meta, sep="\t")
+    else:
+        print("Invalid negative file.")
+        sys.exit(1)
+
     neg_subset = neg_df[neg_df["Sample ID"].isin(ids)]
 
     neg_dict = {}
@@ -247,7 +257,7 @@ def prune_manifest(input_manif, study, outdir):
                 if len(result.stderr) > 0: # if either file returns an error, skip it 
                     skipped_samples.append(line)
                     break # exit loop so file are not appended to final manifest
-                    
+
             else: # if both files are good, include in final manifest
                 pruned_samples.append(line)
 
@@ -308,6 +318,12 @@ def main():
     if study not in studies:
         print("Possible studies include", end=" ")
         print(", ".join(studies))
+        sys.exit(1)
+
+    neg_file_ext = negative_map.split(".")[-1]
+    valid_extensions = ["xlsx", "csv", "tsv"]
+    if neg_file_ext not in valid_extensions:
+        print("Please pass excel, csv, or tsv file to --negatives")
         sys.exit(1)
 
     outdir = Path("sample_mapping_files") / study
