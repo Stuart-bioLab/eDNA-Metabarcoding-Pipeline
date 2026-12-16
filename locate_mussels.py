@@ -180,7 +180,8 @@ def read_replicate_ids(infile):
 
     return replicate_id_list
 
-def get_negatives(ids, meta, mussels):
+def get_eblanks(ids, meta, mussels):
+    """Get all extraction blanks listed in input metadata."""
     file_ext = meta.split(".")[-1]
     if file_ext == "xlsx":
         neg_df = pd.read_excel(meta)
@@ -193,45 +194,50 @@ def get_negatives(ids, meta, mussels):
         sys.exit(1)
 
     neg_subset = neg_df[neg_df["Sample ID"].isin(ids)]
-
-    neg_dict = {}
-
     eblanks = list(neg_subset["Extraction Negative"].dropna().unique())
     eblanks = [re.sub("-rep.", "", x) for x in eblanks]
-    
-    neg_dict["eblanks"] = list(set(eblanks))
 
-    pcrnegs = neg_subset["PCR Negative"].dropna().unique()
-    pcrnegs = [re.sub("-.*$", "", x) for x in pcrnegs]
-
-    neg_dict["pcrnegs"] = list(set(pcrnegs))
-    
-    neg_list = eblanks + pcrnegs
-
-    return neg_dict, neg_list
+    return eblanks
 
 def append_negatives(input_manif, negative_metadata, reads_list, study, mussels, outdir):
     """Append extraction blanks to manifest so they can be run alongside regular samples."""
     rep_id_list = read_replicate_ids(input_manif)
-    neg_dict, neg_list = get_negatives(rep_id_list, negative_metadata, mussels)
+    eblank_list = get_eblanks(rep_id_list, negative_metadata, mussels)
 
     neg_manif = outdir / f"{study}_manifest_with_negatives.tsv"
     shutil.copy(input_manif, neg_manif)
 
     neg_filepath_dict = defaultdict(list)
-    with open(reads_list, "r") as f:
+    pcrneg_list = []
+    with open(reads_list, "r") as f: # iterate over all retrieved read files
         f.readline()
         for line in f.readlines():
-            sam_id, filepath = line.strip().split("\t")
-            if sam_id in neg_list:
-                file_name = filepath.split("/")[-1].split("_")
-                rep_id = file_name[1] if "SP" in file_name[0] else file_name[0]
+            sam_id, filepath = line.strip().split("\t") # get prefix and filepath
+            file_name = filepath.split("/")[-1].split("_") # get file name to parse out replicate number
+            rep_id = file_name[1] if "SP" in file_name[0] else file_name[0] # get sample id with replicate number
+            if sam_id in eblank_list: # append eblank as-is
                 neg_filepath_dict[rep_id].append(filepath)
+            elif "neg" in sam_id: # standardize pcr negative naming conventions
+                if "-rep" in rep_id: # neg-rep1 --> neg1-rep1; neg-rep11 --> neg2-rep1, e.g.
+                    rep_number = rep_id.split("-rep")[-1]
+                    neg_id = "neg2" if len(rep_number) > 1 else "neg1"
+                    rep_id = f"{neg_id}-rep{rep_number[0]}"
+                else: # neg1 --> neg2-rep1, e.g.
+                    neg_id = "neg3"
+                    rep_id = rep_id.replace("neg", f"{neg_id}-rep")
+                pcrneg_list.append(neg_id) # store negatives to add to dict
+                neg_filepath_dict[rep_id].append(filepath)
+                print(neg_id, rep_id)
     
     with open(neg_manif, "a") as f:
         for rep_id, v in neg_filepath_dict.items():
             filepaths = "\t".join(v[:2])
             f.write(f"{rep_id}\t{filepaths}\n")
+    
+    neg_dict = {
+        "eblanks": list(set(eblank_list)),
+        "pcrnegs": list(set(pcrneg_list))
+    }
 
     return neg_dict, neg_manif
 
