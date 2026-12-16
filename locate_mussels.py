@@ -237,21 +237,18 @@ def prune_manifest(input_manif, study, outdir):
         for line in f.readlines():
             left_sam, right_sam = line.strip().split("\t")[1:]
 
-            result = subprocess.run( # count lines in both samples
-                ["wc", "-l", left_sam, right_sam],
-                capture_output=True,
-                text=True
-            )
+            for sample in [left_sam, right_sam]:
+                result = subprocess.run( # check integrity of forward and reverse read files
+                    ["gzip", "-t", sample],
+                    capture_output=True,
+                    text=True
+                )
 
-            num_lines = [ # get the number of lines in each sample
-                int(x.strip().split(" ")[0])
-                for x in
-                result.stdout.split("\n")[:2]
-            ]
-
-            if any([x < 1 for x in num_lines]): # if either sample is empty, skip it
-                skipped_samples.append(line)
-            else:
+                if len(result.stderr) > 0: # if either file returns an error, skip it 
+                    skipped_samples.append(line)
+                    break # exit loop so file are not appended to final manifest
+                    
+            else: # if both files are good, include in final manifest
                 pruned_samples.append(line)
 
     with open(final_manif, "w") as f:
