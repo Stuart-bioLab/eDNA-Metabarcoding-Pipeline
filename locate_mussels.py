@@ -228,12 +228,14 @@ def append_negatives(input_manif, negative_metadata, reads_list, study, mussels,
 def prune_manifest(input_manif, study, outdir):
     """If any files in a pair are empty, throw the pair out."""
     final_manif = outdir / f"final_{study}_manifest.tsv"
+    skipped_manif = outdir / f"{study}_skipped_samples.tsv"
 
     pruned_samples = []
+    skipped_samples = []
     with open(input_manif, "r") as f:
         f.readline()
         for line in f.readlines():
-            rep_id, left_sam, right_sam = line.strip().split("\t")
+            left_sam, right_sam = line.strip().split("\t")[1:]
 
             result = subprocess.run( # count lines in both samples
                 ["wc", "-l", left_sam, right_sam],
@@ -248,14 +250,19 @@ def prune_manifest(input_manif, study, outdir):
             ]
 
             if any([x < 1 for x in num_lines]): # if either sample is empty, skip it
-                continue
+                skipped_samples.append(line)
             else:
-                pruned_samples.append("\t".join([rep_id, left_sam, right_sam]))
+                pruned_samples.append(line)
 
     with open(final_manif, "w") as f:
         f.write(f"sample-id\tforward-absolute-filepath\treverse-absolute-filepath\n")
         for line in pruned_samples:
-            f.write(f"{line}\n")
+            f.write(line)
+
+    with open(skipped_manif, "w") as f:
+        f.write(f"sample-id\tforward-absolute-filepath\treverse-absolute-filepath\n")
+        for line in skipped_samples:
+            f.write(line)
 
     return
 
