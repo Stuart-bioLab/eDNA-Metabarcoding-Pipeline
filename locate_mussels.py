@@ -130,12 +130,12 @@ def find_read_files(data, mussels, outdir):
             split_path = p.name.split("_") # split just the name of the read file
             prefix = split_path[1] if split_path[0].startswith("SP") else split_path[0] # get prefix, dropping SP-## if necessary
             if "neg" in prefix:
-                prefix = fix_neg_prefix(prefix, mussels)
-            f.write(f"{prefix}\t{str(p)}\n") # write prefix and filepath
+                final_prefix = fix_neg_prefix(prefix, mussels)
+            else:
+                final_prefix = re.sub("-rep.", "", prefix) # remove replicate number from prefix so its easier to match with metadata
+            f.write(f"{final_prefix}\t{str(p)}\n") # write prefix and filepath
     
-    sys.exit(0)
-    
-    return outfile
+    return outfile  
 
 def get_filepaths(study_ids, infile):
     """Create dict that groups all read filepaths with their corresponding fastq prefix."""
@@ -236,7 +236,7 @@ def get_eblanks(ids, meta):
 
     return eblanks
 
-def append_negatives(input_manif, negative_metadata, reads_list, pcrneg_list, study, outdir):
+def append_negatives(input_manif, negative_metadata, reads_list, study, outdir):
     """Append extraction blanks to manifest so they can be run alongside regular samples."""
     rep_id_list = read_replicate_ids(input_manif)
     eblank_list = get_eblanks(rep_id_list, negative_metadata)
@@ -245,6 +245,7 @@ def append_negatives(input_manif, negative_metadata, reads_list, pcrneg_list, st
     shutil.copy(input_manif, neg_manif)
 
     neg_filepath_dict = defaultdict(list)
+    pcrneg_list = []
     with open(reads_list, "r") as f: # iterate over all retrieved read files
         f.readline()
         for line in f.readlines():
@@ -253,16 +254,9 @@ def append_negatives(input_manif, negative_metadata, reads_list, pcrneg_list, st
                 file_name = filepath.split("/")[-1].split("_") # get file name to parse out replicate number
                 rep_id = file_name[1] if "SP" in file_name[0] else file_name[0] # get sample id with replicate number
                 neg_filepath_dict[rep_id].append(filepath)
-            # elif "neg" in sam_id: # standardize pcr negative naming conventions
-            #     if "-rep" in rep_id: # neg-rep1 --> neg1-rep1; neg-rep11 --> neg2-rep1, e.g.
-            #         rep_number = rep_id.split("-rep")[-1]
-            #         neg_id = "neg2" if len(rep_number) > 1 else "neg1"
-            #         rep_id = f"{neg_id}-rep{rep_number[0]}"
-            #     else: # neg1 --> neg2-rep1, e.g.
-            #         neg_id = "neg3"
-            #         rep_id = rep_id.replace("neg", f"{neg_id}-rep")
-            #     pcrneg_list.append(neg_id) # store negatives to add to dict
-            #     neg_filepath_dict[rep_id].append(filepath)
+            elif "neg" in sam_id:
+                pcrneg_list.append(sam_id.split("-")[0])
+                neg_filepath_dict[sam_id].append(filepath)
     
     with open(neg_manif, "a") as f:
         for rep_id, v in neg_filepath_dict.items():
