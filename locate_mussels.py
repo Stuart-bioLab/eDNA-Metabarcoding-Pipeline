@@ -196,7 +196,7 @@ def group_by_field_blank(df, study, mussels, outdir):
             if not mussels:
                 for sam_id in sams:
                     f.write(f"{sam_id}\t{fblank}\t{date}\n")
-            else:
+            else: # append to mussel sams to match sample ids for other functions
                 if not fblank == "NA":
                     fblank += "-mussel"
                 for sam_id in sams:
@@ -271,7 +271,7 @@ def append_negatives(input_manif, negative_metadata, reads_list, study, outdir):
     return neg_dict, neg_manif
 
 def prune_manifest(input_manif, study, outdir):
-    """If any files in a pair are empty, throw the pair out."""
+    """Check integrity of fastq files. If any are flagged by gzip, throw out the pair."""
     final_manif = outdir / f"final_{study}_manifest.tsv"
     skipped_manif = outdir / f"{study}_skipped_samples.tsv"
 
