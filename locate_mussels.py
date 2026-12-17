@@ -67,6 +67,41 @@ def subset_metadata(metadata, study, outdir):
 
     return meta_subset_df, no_nan_sam_ids
 
+def fix_neg_prefix(prefix, mussels):
+    if not mussels:
+        if "-rep" in prefix: # neg-rep1 --> neg1-rep1; neg-rep11 --> neg2-rep1, e.g.
+            rep_number = prefix.split("-rep")[-1]
+            neg_number = "neg2" if len(rep_number) > 1 else "neg1"
+            rep_number = rep_number[0]
+        else: # neg1 --> neg3-rep1, e.g.
+            rep_number = prefix[-1]
+            neg_number = "neg3"
+        prefix = f"{neg_number}-rep{rep_number}"
+
+    else:
+        rep_number = prefix.split("neg")[1][0]
+        try:
+            rep_number = int(rep_number)
+        except ValueError:
+            pass
+        if "fallmussel" in prefix:
+            neg_number = "neg1"
+        elif "-mussel" in prefix:
+            neg_number = "neg2"
+            if rep_number == 1:
+                rep_number = 2
+            elif rep_number == 2:
+                rep_number = 3
+            elif rep_number == 4:
+                rep_number = 4
+            else:
+                rep_number = 1
+        else:
+            neg_number = "neg3"
+        prefix = f"{neg_number}-mussel-rep{rep_number}"
+    
+    return prefix
+
 def find_read_files(data, mussels, outdir):
     """Search input dir for fastq files. Write out each read file paired with its prefix."""
     if not mussels:
@@ -94,12 +129,15 @@ def find_read_files(data, mussels, outdir):
         for p in read_paths: # iterate over all fastq files found by rglob
             split_path = p.name.split("_") # split just the name of the read file
             prefix = split_path[1] if split_path[0].startswith("SP") else split_path[0] # get prefix, dropping SP-## if necessary
-            prefix_no_rep = re.sub("-rep.", "", prefix) # remove replicate number from prefix so its easier to match with metadata
-            f.write(f"{prefix_no_rep}\t{str(p)}\n") # write prefix and filepath
+            if "neg" in prefix:
+                prefix = fix_neg_prefix(prefix, mussels)
+            f.write(f"{prefix}\t{str(p)}\n") # write prefix and filepath
     
-    return outfile  
+    sys.exit(0)
+    
+    return outfile
 
-def get_filepaths(study_ids, infile, mussels):
+def get_filepaths(study_ids, infile):
     """Create dict that groups all read filepaths with their corresponding fastq prefix."""
     with open(infile, "r") as f:
         f.readline()
@@ -108,16 +146,15 @@ def get_filepaths(study_ids, infile, mussels):
     filepath_dict = defaultdict(list) # prefix: [read filepaths]
     for l in lines:
         prefix, filepath = l.split("\t")
-        if mussels:
-            prefix = re.sub(r"(-|fall)?mussel", "", prefix)
+        prefix = prefix.replace("-mussel", "")
         if prefix in study_ids:
             filepath_dict[prefix].append(filepath.strip())
     
     return filepath_dict
 
-def write_sample_manifest(study_ids, reads_list, study, mussels, outdir):
+def write_sample_manifest(study_ids, reads_list, study, outdir):
     """Generate manifest file containing read filepaths for all available samples in target study"""
-    filepath_dict = get_filepaths(study_ids, reads_list, mussels)
+    filepath_dict = get_filepaths(study_ids, reads_list)
 
     outfile = outdir / f"{study}_manifest.tsv"
     seen_rep_ids = [] # store replicate ids here so we don't enter duplicates into the manifest
@@ -180,7 +217,7 @@ def read_replicate_ids(infile):
 
     return replicate_id_list
 
-def get_eblanks(ids, meta, mussels):
+def get_eblanks(ids, meta):
     """Get all extraction blanks listed in input metadata."""
     file_ext = meta.split(".")[-1]
     if file_ext == "xlsx":
@@ -199,34 +236,33 @@ def get_eblanks(ids, meta, mussels):
 
     return eblanks
 
-def append_negatives(input_manif, negative_metadata, reads_list, study, mussels, outdir):
+def append_negatives(input_manif, negative_metadata, reads_list, pcrneg_list, study, outdir):
     """Append extraction blanks to manifest so they can be run alongside regular samples."""
     rep_id_list = read_replicate_ids(input_manif)
-    eblank_list = get_eblanks(rep_id_list, negative_metadata, mussels)
+    eblank_list = get_eblanks(rep_id_list, negative_metadata)
 
     neg_manif = outdir / f"{study}_manifest_with_negatives.tsv"
     shutil.copy(input_manif, neg_manif)
 
     neg_filepath_dict = defaultdict(list)
-    pcrneg_list = []
     with open(reads_list, "r") as f: # iterate over all retrieved read files
         f.readline()
         for line in f.readlines():
             sam_id, filepath = line.strip().split("\t") # get prefix and filepath
-            file_name = filepath.split("/")[-1].split("_") # get file name to parse out replicate number
-            rep_id = file_name[1] if "SP" in file_name[0] else file_name[0] # get sample id with replicate number
             if sam_id in eblank_list: # append eblank as-is
+                file_name = filepath.split("/")[-1].split("_") # get file name to parse out replicate number
+                rep_id = file_name[1] if "SP" in file_name[0] else file_name[0] # get sample id with replicate number
                 neg_filepath_dict[rep_id].append(filepath)
-            elif "neg" in sam_id: # standardize pcr negative naming conventions
-                if "-rep" in rep_id: # neg-rep1 --> neg1-rep1; neg-rep11 --> neg2-rep1, e.g.
-                    rep_number = rep_id.split("-rep")[-1]
-                    neg_id = "neg2" if len(rep_number) > 1 else "neg1"
-                    rep_id = f"{neg_id}-rep{rep_number[0]}"
-                else: # neg1 --> neg2-rep1, e.g.
-                    neg_id = "neg3"
-                    rep_id = rep_id.replace("neg", f"{neg_id}-rep")
-                pcrneg_list.append(neg_id) # store negatives to add to dict
-                neg_filepath_dict[rep_id].append(filepath)
+            # elif "neg" in sam_id: # standardize pcr negative naming conventions
+            #     if "-rep" in rep_id: # neg-rep1 --> neg1-rep1; neg-rep11 --> neg2-rep1, e.g.
+            #         rep_number = rep_id.split("-rep")[-1]
+            #         neg_id = "neg2" if len(rep_number) > 1 else "neg1"
+            #         rep_id = f"{neg_id}-rep{rep_number[0]}"
+            #     else: # neg1 --> neg2-rep1, e.g.
+            #         neg_id = "neg3"
+            #         rep_id = rep_id.replace("neg", f"{neg_id}-rep")
+            #     pcrneg_list.append(neg_id) # store negatives to add to dict
+            #     neg_filepath_dict[rep_id].append(filepath)
     
     with open(neg_manif, "a") as f:
         for rep_id, v in neg_filepath_dict.items():
@@ -331,7 +367,11 @@ def main():
         print("Please pass excel, csv, or tsv file to --negatives")
         sys.exit(1)
 
-    outdir = Path("sample_mapping_files") / study
+    parent_dir = Path("sample_mapping_files")
+    if mussels:
+        outdir = parent_dir / f"{study}_mussels"
+    else:
+        outdir = parent_dir / study
     outdir.mkdir(exist_ok=True, parents=True)
     meta_study_df, study_ids = subset_metadata(metadata, study, outdir)
     
@@ -343,11 +383,11 @@ def main():
                 print("Supply path to data dir.")
                 sys.exit(1)
     
-    study_manif = write_sample_manifest(study_ids, reads_list, study, mussels, outdir)
+    study_manif = write_sample_manifest(study_ids, reads_list, study, outdir)
 
     fblank_map_file = group_by_field_blank(meta_study_df, study, mussels, outdir)
 
-    neg_dict, neg_manif = append_negatives(study_manif, negative_map, reads_list, study, mussels, outdir)
+    neg_dict, neg_manif = append_negatives(study_manif, negative_map, reads_list, study, outdir)
 
     prune_manifest(neg_manif, study, outdir)
 
