@@ -227,7 +227,6 @@ def append_negatives(input_manif, negative_metadata, reads_list, study, mussels,
                     rep_id = rep_id.replace("neg", f"{neg_id}-rep")
                 pcrneg_list.append(neg_id) # store negatives to add to dict
                 neg_filepath_dict[rep_id].append(filepath)
-                print(neg_id, rep_id)
     
     with open(neg_manif, "a") as f:
         for rep_id, v in neg_filepath_dict.items():
